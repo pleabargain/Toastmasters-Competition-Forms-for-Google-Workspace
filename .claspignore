@@ -1,0 +1,4 @@
+tests/
+tests/smoke_test.js
+.clasp.json.placeholder
+sample-data/README.md

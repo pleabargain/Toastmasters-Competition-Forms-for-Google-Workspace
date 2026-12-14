@@ -1,0 +1,582 @@
+/**
+ * app.js
+ * Front-end logic for both pages, injected into index.html and admin.html.
+ *
+ * Member page: verifies the Google session with the server, renders the
+ * authenticated email, populates options, validates client-side (UX only) and
+ * submits to a server-side validated endpoint.
+ *
+ * Admin page: loads filtered registrations, statistics and role coverage, and
+ * exports CSVs. Every admin function is re-checked on the server.
+ *
+ * This file is embedded into the page by Code.gs, so it must not contain a
+ * closing script tag anywhere.
+ */
+(function () {
+  'use strict';
+
+  var PAGE = document.body.getAttribute('data-page') || 'member';
+  var memberState = { options: null, user: null, submitting: false };
+  var adminState = { filters: {} };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function setStatus(id, message, type) {
+    var element = byId(id);
+    if (!element) return;
+    element.className = 'alert ' + (type || 'info') + (message ? '' : ' d-none');
+    element.textContent = message || '';
+  }
+
+  function call(name, args, success, failure) {
+    google.script.run
+      .withSuccessHandler(success)
+      .withFailureHandler(function (error) {
+        var message = error && error.message ? error.message : String(error);
+        if (failure) failure(message);
+        else setStatus('formStatus', 'Request failed: ' + message, 'danger');
+      })[name](args);
+  }
+
+  function escapeHtml(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .split('&').join('&amp;')
+      .split('<').join('&lt;')
+      .split('>').join('&gt;')
+      .split('"').join('&quot;')
+      .split("'").join('&#39;');
+  }
+
+  function formatDate(value) {
+    if (!value) return '—';
+    var date = new Date(value);
+    if (isNaN(date.getTime())) return String(value);
+    return date.toLocaleString();
+  }
+
+  if (PAGE === 'admin') {
+    initAdmin();
+  } else {
+    initMember();
+  }
+
+  /* ========================================================================
+   * Member page
+   * ====================================================================== */
+
+  function initMember() {
+    bindMemberEvents();
+    loadIdentity();
+  }
+
+  function bindMemberEvents() {
+    var form = byId('registrationForm');
+    if (!form) return;
+
+    form.addEventListener('submit', handleSubmit);
+    byId('contestCategory').addEventListener('change', toggleOtherCategory);
+    byId('contestLevel').addEventListener('change', toggleOtherLevel);
+    byId('rolesGroup').addEventListener('change', updateRolesSelected);
+    [byId('fullName'), byId('memberClub'), byId('homeDistrict'), byId('country'), byId('contestClub')]
+      .forEach(function (element) {
+        if (element) element.addEventListener('input', clearFormStatus);
+      });
+  }
+
+  function loadIdentity() {
+    call('getUserInfo', {}, function (user) {
+      memberState.user = user;
+      renderUser(user);
+      if (user.loggedIn && user.domainAllowed) {
+        loadOptions();
+      } else {
+        setSubmitEnabled(false);
+        setStatus('formStatus', user.message || 'Please sign in with a Google account to register.', 'warning');
+      }
+    }, function (message) {
+      memberState.user = { loggedIn: false, email: '', name: '', domainAllowed: false };
+      setSubmitEnabled(false);
+      setStatus('formStatus', 'Could not verify sign-in: ' + message, 'danger');
+    });
+  }
+
+  function renderUser(user) {
+    var email = byId('emailDisplay');
+    var name = byId('nameDisplay');
+    if (email) email.value = user.email || '';
+    if (name) name.value = user.name || '';
+    var who = byId('whoAmI');
+    if (who) {
+      who.textContent = user.loggedIn
+        ? (user.isAdmin ? 'Signed in as administrator: ' : 'Signed in as ') + user.email
+        : 'Not signed in';
+    }
+    var authNotice = byId('authNotice');
+    if (authNotice) {
+      authNotice.textContent = user.loggedIn
+        ? 'Your email is read-only and comes from your Google account.'
+        : 'You must be signed in to a Google account to register.';
+    }
+    var manualWrap = byId('manualEmailWrap');
+    if (manualWrap) manualWrap.classList.toggle('d-none', !user.emailUnavailable);
+    var emailInput = byId('emailInput');
+    if (emailInput) emailInput.value = '';
+  }
+
+  function loadOptions() {
+    call('getFormOptions', {}, function (response) {
+      if (!response || !response.ok) {
+        setSubmitEnabled(false);
+        setStatus('formStatus', response && response.message ? response.message : 'Unable to load form options.', 'warning');
+        return;
+      }
+      memberState.options = response.options;
+      renderOptions(response.options);
+      setSubmitEnabled(true);
+      setStatus('formStatus', '', '');
+    }, function (message) {
+      setSubmitEnabled(false);
+      setStatus('formStatus', 'Unable to load form options: ' + message, 'danger');
+    });
+  }
+
+  function renderOptions(options) {
+    var category = byId('contestCategory');
+    var level = byId('contestLevel');
+    var experience = byId('experienceLevel');
+    var previous = byId('previousExperience');
+
+    fillSelect(category, options.categories, 'Select a category…');
+    fillSelect(level, options.levels, 'Select a level…');
+    fillSelect(experience, options.experienceLevels, 'Select…');
+    fillSelect(previous, options.previousExperienceOptions, 'Select…');
+
+    var rolesGroup = byId('rolesGroup');
+    if (rolesGroup) {
+      rolesGroup.innerHTML = '';
+      options.roles.forEach(function (role) {
+        var wrapper = document.createElement('div');
+        wrapper.className = 'col-md-4 col-lg-4';
+        var label = document.createElement('label');
+        label.className = 'form-check';
+        var checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'form-check-input';
+        checkbox.name = 'roles';
+        checkbox.value = role;
+        checkbox.id = 'role_' + slugify(role);
+        label.appendChild(checkbox);
+        label.appendChild(document.createTextNode(' ' + role));
+        wrapper.appendChild(label);
+        rolesGroup.appendChild(wrapper);
+      });
+    }
+
+    byId('contestEvent').textContent = options.contestEvent;
+    byId('categorySummary').textContent = options.categories.length + ' categories';
+    byId('roleSummary').textContent = options.roles.length + ' roles';
+    byId('formVersion').textContent = 'Form version ' + options.formVersion;
+    byId('rolesSelected').textContent = '0 selected';
+    byId('submitHint').textContent = options.requireAtLeastOneRole
+      ? 'Select at least one role to enable submission.'
+      : 'You may submit without selecting a role.';
+
+    toggleOtherCategory();
+    toggleOtherLevel();
+    updateRolesSelected();
+  }
+
+  function fillSelect(select, values, placeholder) {
+    if (!select) return;
+    select.innerHTML = '';
+    var placeholderOption = document.createElement('option');
+    placeholderOption.value = '';
+    placeholderOption.textContent = placeholder || 'Select…';
+    select.appendChild(placeholderOption);
+    values.forEach(function (value) {
+      var option = document.createElement('option');
+      option.value = value;
+      option.textContent = value;
+      select.appendChild(option);
+    });
+  }
+
+  function slugify(value) {
+    return String(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|$/g, '');
+  }
+
+  function toggleOtherCategory() {
+    var select = byId('contestCategory');
+    var detail = byId('otherCategory');
+    var label = byId('otherCategoryLabel');
+    var show = select && select.value === 'Other';
+    if (detail) detail.required = show;
+    if (label) label.hidden = !show;
+    if (detail) detail.classList.toggle('d-none', !show);
+  }
+
+  function toggleOtherLevel() {
+    var select = byId('contestLevel');
+    var detail = byId('otherLevel');
+    var label = byId('otherLevelLabel');
+    var show = select && select.value === 'Other';
+    if (detail) detail.required = show;
+    if (label) label.hidden = !show;
+    if (detail) detail.classList.toggle('d-none', !show);
+  }
+
+  function selectedRoles() {
+    var boxes = document.querySelectorAll('input[name="roles"]:checked');
+    return Array.prototype.map.call(boxes, function (box) { return box.value; });
+  }
+
+  function updateRolesSelected() {
+    var count = selectedRoles().length;
+    var badge = byId('rolesSelected');
+    if (badge) badge.textContent = count + ' selected';
+    var error = byId('rolesError');
+    if (error) error.classList.toggle('d-none', count !== 0);
+  }
+
+  function setSubmitEnabled(enabled) {
+    var button = byId('submitButton');
+    if (button) button.disabled = !enabled;
+  }
+
+  function clearFormStatus() {
+    if (byId('formStatus')) setStatus('formStatus', '', '');
+  }
+
+  function readForm() {
+    var value = function (id) { return byId(id) ? byId(id).value.trim() : ''; };
+    return {
+      email: byId('emailInput') ? byId('emailInput').value.trim() : '',
+      fullName: value('fullName'),
+      phone: value('phone'),
+      memberClub: value('memberClub'),
+      homeDistrict: value('homeDistrict'),
+      country: value('country'),
+      contestCategory: value('contestCategory'),
+      otherCategory: value('otherCategory'),
+      contestLevel: value('contestLevel'),
+      otherLevel: value('otherLevel'),
+      contestClub: value('contestClub'),
+      area: value('area'),
+      division: value('division'),
+      contestDistrict: value('contestDistrict'),
+      region: value('region'),
+      experienceLevel: value('experienceLevel'),
+      previousExperience: value('previousExperience'),
+      comments: value('comments'),
+      specialRequirements: value('specialRequirements'),
+      roles: selectedRoles()
+    };
+  }
+
+  function validateClient(values) {
+    var errors = [];
+    if (memberState.user && memberState.user.emailUnavailable && !values.email) {
+      errors.push('Enter your email address to continue.');
+    }
+    if (!values.fullName) errors.push('Full name is required.');
+    if (!values.memberClub) errors.push('Your club is required.');
+    if (!values.homeDistrict) errors.push('Your district is required.');
+    if (!values.country) errors.push('Country is required.');
+    if (!values.contestCategory) errors.push('Contest category is required.');
+    if (values.contestCategory === 'Other' && !values.otherCategory) errors.push('Please specify the other category.');
+    if (!values.contestLevel) errors.push('Contest level is required.');
+    if (values.contestLevel === 'Other' && !values.otherLevel) errors.push('Please specify the other level.');
+    if (!values.contestClub) errors.push('Contest club is required.');
+    if (!values.experienceLevel) errors.push('Experience level is required.');
+
+    var requireRole = memberState.options ? memberState.options.requireAtLeastOneRole : true;
+    if (requireRole && values.roles.length === 0) errors.push('Select at least one role.');
+
+    var maxRoles = memberState.options ? memberState.options.maxRolesPerUser : 5;
+    if (values.roles.length > maxRoles) errors.push('You may select at most ' + maxRoles + ' roles.');
+
+    return errors;
+  }
+
+  function handleSubmit(event) {
+    event.preventDefault();
+    if (memberState.submitting) return;
+
+    var values = readForm();
+    var errors = validateClient(values);
+    if (errors.length > 0) {
+      setStatus('formStatus', errors[0], 'danger');
+      return;
+    }
+
+    memberState.submitting = true;
+    var button = byId('submitButton');
+    if (button) button.disabled = true;
+    setStatus('formStatus', 'Submitting your registration…', 'info');
+
+    call('submitRegistration', values, function (result) {
+      memberState.submitting = false;
+      setSubmitEnabled(Boolean(memberState.user && memberState.user.loggedIn));
+      if (result && result.ok) {
+        setStatus('formStatus', result.message || 'Registration submitted.', 'success');
+        form.reset();
+        // Reset dynamic sections after a successful submit.
+        toggleOtherCategory();
+        toggleOtherLevel();
+        updateRolesSelected();
+        if (memberState.options) {
+          byId('contestCategory').value = '';
+          byId('contestLevel').value = '';
+          byId('experienceLevel').value = '';
+          byId('previousExperience').value = '';
+        }
+      } else {
+        setStatus('formStatus', (result && result.message) || 'Submission failed.', 'danger');
+      }
+    }, function (message) {
+      memberState.submitting = false;
+      setSubmitEnabled(true);
+      setStatus('formStatus', 'Submission failed: ' + message, 'danger');
+    });
+  }
+
+  /* ========================================================================
+   * Admin page
+   * ====================================================================== */
+
+  function initAdmin() {
+    bindAdminEvents();
+    call('getUserInfo', {}, function (user) {
+      var element = byId('adminEmail');
+      if (element) element.textContent = user.loggedIn ? user.email : 'Not signed in';
+    }, function () {});
+    loadAdminOptions();
+    loadRegistrations();
+    loadCoverage();
+    loadStatistics();
+  }
+
+  function bindAdminEvents() {
+    var refresh = byId('refreshButton');
+    if (refresh) refresh.addEventListener('click', loadRegistrations);
+    var coverage = byId('loadCoverageButton');
+    if (coverage) coverage.addEventListener('click', loadCoverage);
+    ['searchInput', 'categoryFilter', 'roleFilter', 'statusFilter'].forEach(function (id) {
+      var element = byId(id);
+      if (element) element.addEventListener('input', debounce(loadRegistrations, 350));
+    });
+    var exportRegistrations = byId('exportRegistrations');
+    if (exportRegistrations) exportRegistrations.addEventListener('click', function () { exportCsv('registrations'); });
+    var exportVolunteers = byId('exportVolunteers');
+    if (exportVolunteers) exportVolunteers.addEventListener('click', function () { exportCsv('volunteers'); });
+    var back = byId('backToForm');
+    if (back) back.addEventListener('click', function (event) {
+      event.preventDefault();
+      window.location.href = window.location.pathname;
+    });
+  }
+
+  function currentFilters() {
+    return {
+      search: byId('searchInput') ? byId('searchInput').value.trim() : '',
+      category: byId('categoryFilter') ? byId('categoryFilter').value : '',
+      role: byId('roleFilter') ? byId('roleFilter').value : '',
+      status: byId('statusFilter') ? byId('statusFilter').value : ''
+    };
+  }
+
+  function loadAdminOptions() {
+    call('getFilterOptions', {}, function (response) {
+      if (!response || !response.ok) {
+        setStatus('adminStatus', response && response.message ? response.message : 'Unable to load admin options.', 'danger');
+        return;
+      }
+      var options = response.options;
+      fillSelect(byId('categoryFilter'), options.categories, 'All categories');
+      fillSelect(byId('roleFilter'), options.roles, 'All roles');
+      fillSelect(byId('statusFilter'), options.statuses, 'All statuses');
+    }, function (message) {
+      setStatus('adminStatus', 'Unable to load admin options: ' + message, 'danger');
+    });
+  }
+
+  function loadRegistrations() {
+    adminState.filters = currentFilters();
+    call('listRegistrations', adminState.filters, function (response) {
+      if (!response || !response.ok) {
+        setStatus('adminStatus', response && response.message ? response.message : 'Unable to load registrations.', 'danger');
+        return;
+      }
+      renderRegistrations(response.rows || []);
+      setStatus('adminStatus', '', '');
+    }, function (message) {
+      setStatus('adminStatus', 'Unable to load registrations: ' + message, 'danger');
+    });
+  }
+
+  function renderRegistrations(rows) {
+    var body = byId('registrationsBody');
+    if (!body) return;
+    body.innerHTML = '';
+
+    if (rows.length === 0) {
+      var emptyRow = document.createElement('tr');
+      var emptyCell = document.createElement('td');
+      emptyCell.colSpan = 9;
+      emptyCell.className = 'text-muted';
+      emptyCell.textContent = 'No registrations match the current filters.';
+      emptyRow.appendChild(emptyCell);
+      body.appendChild(emptyRow);
+    }
+
+    rows.forEach(function (row) {
+      var tr = document.createElement('tr');
+      var values = [
+        row.RegistrationID,
+        formatDate(row.Timestamp),
+        row.FullName,
+        row.UserEmail,
+        row.MemberClub + ' / ' + row.HomeDistrict,
+        row.ContestCategory + (row.OtherCategory ? ' (' + row.OtherCategory + ')' : ''),
+        row.ContestLevel,
+        String(row.Roles || '').replace(/\|/g, ', '),
+        row.RegistrationStatus
+      ];
+      values.forEach(function (value, index) {
+        var td = document.createElement('td');
+        td.textContent = value === null || value === undefined ? '—' : value;
+        if (index === 7) {
+          td.title = String(row.Roles || '').replace(/\|/g, ', ');
+        }
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+
+    var count = byId('registrationsCount');
+    if (count) count.textContent = rows.length + ' registration(s) shown';
+  }
+
+  function loadCoverage() {
+    call('getRoleCoverage', {}, function (response) {
+      if (!response || !response.ok) {
+        setStatus('adminStatus', response && response.message ? response.message : 'Unable to load coverage.', 'danger');
+        return;
+      }
+      var body = byId('coverageBody');
+      if (!body) return;
+      body.innerHTML = '';
+      response.coverage.forEach(function (row) {
+        var tr = document.createElement('tr');
+        [row.role, row.count, row.covered ? 'Covered' : 'Uncovered'].forEach(function (text, index) {
+          var td = document.createElement('td');
+          td.textContent = text;
+          if (index === 2) {
+            td.className = row.covered ? 'text-success' : 'text-danger';
+          }
+          tr.appendChild(td);
+        });
+        body.appendChild(tr);
+      });
+      var uncovered = byId('statUncovered');
+      if (uncovered) uncovered.textContent = response.uncoveredRoles.length;
+    }, function (message) {
+      setStatus('adminStatus', 'Unable to load coverage: ' + message, 'danger');
+    });
+  }
+
+  function loadStatistics() {
+    call('getStatistics', {}, function (response) {
+      if (!response || !response.ok) return;
+      var stats = response.stats;
+      var total = byId('statTotal');
+      var users = byId('statUsers');
+      var slots = byId('statSlots');
+      if (total) total.textContent = stats.totalRegistrations;
+      if (users) users.textContent = stats.uniqueUsers;
+      if (slots) slots.textContent = stats.totalRoleSlots;
+
+      var container = byId('statisticsBody');
+      if (!container) return;
+      container.innerHTML = '';
+
+      function addTitle(text) {
+        var title = document.createElement('div');
+        title.className = 'mt-2 fw-bold';
+        title.textContent = text;
+        container.appendChild(title);
+      }
+
+      function addRow(label, value) {
+        var row = document.createElement('div');
+        row.className = 'd-flex justify-content-between';
+        var key = document.createElement('span');
+        key.textContent = label;
+        var count = document.createElement('span');
+        count.textContent = value;
+        row.appendChild(key);
+        row.appendChild(count);
+        container.appendChild(row);
+      }
+
+      addTitle('By category');
+      Object.keys(stats.byCategory).sort().forEach(function (key) {
+        addRow(key, stats.byCategory[key]);
+      });
+      addTitle('By level');
+      Object.keys(stats.byLevel).sort().forEach(function (key) {
+        addRow(key, stats.byLevel[key]);
+      });
+      addTitle('By status');
+      Object.keys(stats.byStatus).sort().forEach(function (key) {
+        addRow(key, stats.byStatus[key]);
+      });
+    }, function (message) {
+      setStatus('adminStatus', 'Unable to load statistics: ' + message, 'danger');
+    });
+  }
+
+  function exportCsv(kind) {
+    var success = function (response) {
+      if (!response || !response.ok) {
+        setStatus('adminStatus', response && response.message ? response.message : 'Export failed.', 'danger');
+        return;
+      }
+      downloadCsv(response.filename, response.csv);
+      setStatus('adminStatus', 'Export started: ' + response.filename, 'success');
+    };
+    var failure = function (message) {
+      setStatus('adminStatus', 'Export failed: ' + message, 'danger');
+    };
+
+    if (kind === 'registrations') {
+      call('exportRegistrationsCsv', adminState.filters, success, failure);
+    } else {
+      call('exportVolunteersCsv', adminState.filters, success, failure);
+    }
+  }
+
+  function downloadCsv(filename, csv) {
+    var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = filename || 'export.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function debounce(fn, wait) {
+    var timer = null;
+    return function () {
+      var context = this;
+      var args = arguments;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () { fn.apply(context, args); }, wait);
+    };
+  }
+})();
